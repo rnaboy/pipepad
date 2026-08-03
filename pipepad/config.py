@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import dataclass, asdict
+import tempfile
+from dataclasses import dataclass, asdict, field, fields
 from pathlib import Path
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "pipepad"
@@ -20,6 +21,10 @@ class Config:
     monitor_volume: float = 1.0  # volumen del monitoreo local
     set_default: bool = True     # poner el mic virtual como entrada por defecto
     keep_devices: bool = False   # no destruir el mic virtual al salir
+    keepalive: bool = True       # flujo continuo de silencio (evita cortes en Discord/juegos)
+    exclusive: bool = True       # lanzar un sonido corta el anterior
+    saturation: int = 0          # 0 = normal, 1 = media, 2 = alta
+    keymap: dict = field(default_factory=dict)  # nombre de sonido -> atajo ("F6", "CTRL+F1")
     yt_dlp: str = "yt-dlp"       # binario usado por `pipepad add <url>`
 
     @property
@@ -49,8 +54,11 @@ class Config:
             return cfg
 
         defaults = cls()
+        valid_keys = {f.name for f in fields(cls)}
         for key, value in data.items():
-            if not hasattr(defaults, key):
+            # Solo campos reales del dataclass: claves como "dir" o "save"
+            # chocarían con la property/el método y romperían el setattr.
+            if key not in valid_keys:
                 continue
             default = getattr(defaults, key)
             try:
@@ -61,10 +69,18 @@ class Config:
                         coerced = value.lower() == "true"
                     else:
                         raise ValueError(value)
+                elif isinstance(default, int):
+                    coerced = int(value)
                 elif isinstance(default, float):
                     coerced = float(value)
                 elif isinstance(default, str):
                     if not isinstance(value, str):
+                        raise ValueError(value)
+                    coerced = value
+                elif isinstance(default, dict):
+                    if not (isinstance(value, dict)
+                            and all(isinstance(k, str) and isinstance(v, str)
+                                    for k, v in value.items())):
                         raise ValueError(value)
                     coerced = value
                 else:
@@ -76,8 +92,17 @@ class Config:
             setattr(cfg, key, coerced)
         cfg.volume = max(0.0, min(2.0, cfg.volume))
         cfg.monitor_volume = max(0.0, min(2.0, cfg.monitor_volume))
+        cfg.saturation = max(0, min(2, cfg.saturation))
         return cfg
 
     def save(self) -> None:
+        # Escritura atómica: se guarda en cada tick del deslizador de volumen;
+        # un corte a mitad de write no debe dejar un config.json truncado.
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False) + "\n")
+        fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".config-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(asdict(self), indent=2, ensure_ascii=False) + "\n")
+            os.replace(tmp, CONFIG_FILE)
+        finally:
+            Path(tmp).unlink(missing_ok=True)

@@ -47,8 +47,15 @@ def _build_parser() -> argparse.ArgumentParser:
     add.add_argument("source", help="ruta de archivo o URL (YouTube, TikTok, …)")
     add.add_argument("name", nargs="?", default=None, help="nombre con el que guardarlo")
 
-    cfg_cmd = sub.add_parser("set", help="cambiar configuración (volume, monitor)")
-    cfg_cmd.add_argument("key", choices=["volume", "monitor"])
+    bind = sub.add_parser("bind", help="asignar un atajo global a un sonido")
+    bind.add_argument("name", help="nombre del sonido")
+    bind.add_argument("trigger", help="atajo, p. ej. F6 o CTRL+F1")
+    unbind = sub.add_parser("unbind", help="quitar el atajo global de un sonido")
+    unbind.add_argument("name", help="nombre del sonido")
+
+    cfg_cmd = sub.add_parser(
+        "set", help="cambiar configuración (volume, monitor, saturation, exclusive)")
+    cfg_cmd.add_argument("key", choices=["volume", "monitor", "saturation", "exclusive"])
     cfg_cmd.add_argument("value")
     return p
 
@@ -94,13 +101,20 @@ def _cmd_play(args, cfg: Config) -> int:
 
 
 def _cmd_set(args, cfg: Config) -> int:
+    value: float | int | bool
     if args.key == "volume":
         try:
-            value: float | bool = max(0.0, min(2.0, float(args.value)))
+            value = max(0.0, min(2.0, float(args.value)))
         except ValueError:
             print(f"Error: '{args.value}' no es un número.", file=sys.stderr)
             return 1
-    else:
+    elif args.key == "saturation":
+        try:
+            value = max(0, min(2, int(args.value)))
+        except ValueError:
+            print(f"Error: '{args.value}' debe ser 0, 1 o 2.", file=sys.stderr)
+            return 1
+    else:  # monitor, exclusive
         value = args.value.lower() in TRUE_WORDS
 
     resp = send({"cmd": "set", "key": args.key, "value": value})
@@ -111,6 +125,38 @@ def _cmd_set(args, cfg: Config) -> int:
         print(f"Error: {resp.get('error')}", file=sys.stderr)
         return 1
     print("OK")
+    return 0
+
+
+def _cmd_bind(args, cfg: Config) -> int:
+    if args.command == "bind":
+        req = {"cmd": "bind", "name": args.name, "trigger": args.trigger}
+    else:
+        req = {"cmd": "unbind", "name": args.name}
+    resp = send(req)
+    if resp is not None:
+        if not resp.get("ok"):
+            print(f"Error: {resp.get('error')}", file=sys.stderr)
+            return 1
+        if args.command == "bind":
+            print(f"«{resp['bound']}» → {resp['trigger']}. Si el sistema pide "
+                  "confirmación, acéptala.")
+        else:
+            print(f"Atajo de «{resp['unbound']}» borrado.")
+        return 0
+
+    # Sin daemon: guardar en la config; el portal lo registrará cuando
+    # arranquen la GUI o el daemon.
+    from .audio import list_sounds, resolve
+    if args.command == "bind":
+        name = resolve(args.name, list_sounds(cfg.dir))
+        cfg.keymap[name] = args.trigger
+        cfg.save()
+        print(f"«{name}» → {args.trigger} (se activará al abrir PipePad).")
+    else:
+        removed = cfg.keymap.pop(args.name, None)
+        cfg.save()
+        print("Atajo borrado." if removed else "Ese sonido no tenía atajo.")
     return 0
 
 
@@ -143,13 +189,19 @@ def _cmd_simple(command: str, cfg: Config) -> int:
             print(f"Biblioteca:        {resp['sounds_dir']}")
             print(f"Volumen:           {float(resp['volume']):.2f}  |  Monitor: "
                   f"{'sí' if resp['monitor'] else 'no'}")
+            print(f"Saturación:        {resp.get('saturation', 0)}  |  Exclusivo: "
+                  f"{'sí' if resp.get('exclusive', True) else 'no'}")
+            keymap = resp.get("keymap") or {}
+            if keymap:
+                print("Atajos:            "
+                      + ", ".join(f"{k}={v}" for k, v in sorted(keymap.items())))
         else:
             print(f"Biblioteca:        {cfg.dir} ({len(list_sounds(cfg.dir))} sonidos)")
         return 0
 
     if command == "setup":
-        VirtualMic().setup(set_default=cfg.set_default)
-        print("Micrófono virtual «PipePad-Microphone» activo. "
+        VirtualMic().setup(set_default=cfg.set_default, keepalive=cfg.keepalive)
+        print("Micrófono virtual «PipePad Microphone» activo. "
               "Selecciónalo en tu juego o déjalo como entrada por defecto.")
         return 0
 
@@ -184,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "set":
             return _cmd_set(args, cfg)
+        if args.command in ("bind", "unbind"):
+            return _cmd_bind(args, cfg)
         return _cmd_simple(args.command, cfg)
     except (AudioError, DaemonError) as e:
         print(f"Error: {e}", file=sys.stderr)

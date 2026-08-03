@@ -7,16 +7,28 @@ Play sounds that your teammates hear over voice chat in **Left 4 Dead 2, CS2, Di
 
 ## How it works
 
-PipePad uses PipeWire to create a virtual microphone called **"PipePad-Microphone"**:
+PipePad uses PipeWire to create a virtual microphone called **"PipePad Microphone"**:
 
 ```
-sound.mp3 ──▶ pipepad_sink ──▶ pipepad_mic ("PipePad-Microphone") ──▶ your game
+sound.mp3 ──▶ pipepad_sink ──▶ pipepad_mic ("PipePad Microphone") ──▶ your game
        └──▶ your speakers (optional, "monitor")
 ```
 
-Any game or voice app sees it as a regular microphone. On startup PipePad also
-sets it as the system **default input** (restoring the previous one on exit),
-so most games pick it up with zero configuration.
+On startup PipePad also sets it as the system **default input** (restoring the
+previous one on exit). To keep the signal **constant and glitch-free** (like
+Soundpad on Windows), PipePad feeds a continuous silence stream into the mic
+(keepalive) and creates the nodes with suspension disabled, so the device never
+"falls asleep" between sounds.
+
+## Features
+
+- 🎛️ **Sound list with per-sound hotkeys** shown next to each name.
+- ⌨️ **Real global hotkeys on Wayland** (XDG GlobalShortcuts portal): they work
+  with a game in the foreground, on KDE and GNOME.
+- ✂️ **Exclusive mode**: playing a sound cuts off the previous one (configurable).
+- 🔥 **3-level saturation** ("broken mic" effect): normal, medium, high.
+- 📥 `pipepad add <url> <name>` downloads audio via yt-dlp (YouTube, TikTok…).
+- 🔊 Local monitoring with independent volume.
 
 ## Install
 
@@ -34,33 +46,41 @@ Uninstall with `./uninstall.sh`.
 ## Usage
 
 ```bash
-pipepad                      # GUI
+pipepad                      # GUI (click a row to play; "＋ tecla" assigns a hotkey)
 pipepad list                 # list your library (default: ~/Music/soundpad)
 pipepad play xd              # play a sound (prefix matching works)
+pipepad bind xd F6           # global hotkey (CTRL, ALT, SHIFT, LOGO modifiers)
+pipepad unbind xd
+pipepad set saturation 2     # 0 normal, 1 medium, 2 high
+pipepad set exclusive off    # allow overlapping sounds
 pipepad stop                 # stop everything
-pipepad add https://... lol  # download audio with yt-dlp, save as "lol"
-pipepad add ~/clip.mp4 clip  # import a local file (auto-converted)
-pipepad daemon               # headless mode (CLI-only)
+pipepad add https://... lol  # download audio with yt-dlp
+pipepad daemon               # headless mode (hotkeys + CLI, no window)
 pipepad setup / teardown     # create / destroy the virtual mic manually
 ```
 
-While the GUI or daemon is running, `pipepad play <name>` responds instantly
-through a Unix socket — bind it to system keyboard shortcuts
-(GNOME: Settings → Keyboard → Custom Shortcuts) for **global hotkeys that work
-inside games, even on Wayland**.
-
 ## Game setup
 
-1. Launch PipePad (or `pipepad setup`).
+1. Launch PipePad (or `pipepad daemon`).
 2. In **Steam → Settings → Voice** (or the game's audio settings) pick
-   **PipePad-Microphone**. Games using the "default" mic need no changes.
-3. Enjoy. In L4D2, `voice_loopback 1` in the console lets you hear yourself.
+   **PipePad Microphone**. Games using the "default" mic need no changes.
+3. In L4D2, `voice_loopback 1` in the console lets you hear yourself.
+
+### If it sounds choppy or robotic
+
+Voice apps ship filters tuned for human speech that mangle music:
+
+- **Discord**: Settings → Voice & Video → disable **Noise Suppression** (Krisp),
+  **Echo Cancellation** and **Automatic Input Volume**; switch Input Sensitivity
+  to manual and drop the threshold to minimum.
+- **Steam**: Settings → Voice → disable echo cancellation and noise suppression,
+  set the mic threshold to off.
 
 ## Configuration
 
 `~/.config/pipepad/config.json` — see the Spanish README for the full table:
 `sounds_dir`, `volume`, `monitor`, `monitor_volume`, `set_default`,
-`keep_devices`, `yt_dlp`.
+`keep_devices`, `keepalive`, `exclusive`, `saturation`, `keymap`, `yt_dlp`.
 
 ## Alternatives
 

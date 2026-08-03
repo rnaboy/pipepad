@@ -13,7 +13,7 @@ import socketserver
 import threading
 from pathlib import Path
 
-from .audio import AudioError, Engine
+from .audio import AudioError, Engine, resolve
 from .config import Config
 
 SOCK_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "pipepad"
@@ -67,16 +67,40 @@ class _Server(socketserver.ThreadingUnixStreamServer):
 
 
 class Daemon:
-    """Sirve el protocolo de control sobre un Engine compartido."""
+    """Sirve el protocolo de control sobre un Engine compartido.
+
+    `hotkeys` (opcional) es la sesión del portal GlobalShortcuts del proceso
+    dueño; bind/unbind la re-registran. Sus métodos deben ejecutarse en el
+    bucle GLib, de ahí los GLib.idle_add.
+    """
 
     def __init__(self, engine: Engine):
         self.engine = engine
+        self.hotkeys = None  # hotkeys.GlobalShortcuts | None
+        self.hotkeys_factory = None  # crea la sesión del portal en el bucle GLib
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
         self._done = threading.Event()
         self._stop_lock = threading.Lock()
+        self._loop = None  # GLib.MainLoop en modo daemon
 
     # ---- protocolo ----
+
+    def _sync_hotkeys(self) -> None:
+        if self.hotkeys is None and self.hotkeys_factory is None:
+            return
+        from gi.repository import GLib
+
+        keymap = dict(self.engine.cfg.keymap)
+
+        def apply() -> bool:
+            if self.hotkeys is None and self.hotkeys_factory is not None:
+                self.hotkeys = self.hotkeys_factory()
+            if self.hotkeys is not None:
+                self.hotkeys.rebind(keymap)
+            return False
+
+        GLib.idle_add(apply)
 
     def dispatch(self, req: dict) -> dict:
         cmd = req.get("cmd")
@@ -84,11 +108,13 @@ class Daemon:
             if req.get("path"):
                 path = Path(req["path"])
                 self.engine.play_path(
-                    path, volume=req.get("volume"), monitor=req.get("monitor")
+                    path, volume=req.get("volume"), monitor=req.get("monitor"),
+                    saturation=req.get("saturation"),
                 )
                 return {"ok": True, "playing": path.name}
             resolved = self.engine.play_name(
-                req.get("name", ""), volume=req.get("volume"), monitor=req.get("monitor")
+                req.get("name", ""), volume=req.get("volume"),
+                monitor=req.get("monitor"), saturation=req.get("saturation"),
             )
             return {"ok": True, "playing": resolved}
         if cmd == "stop":
@@ -103,6 +129,9 @@ class Daemon:
                 "sounds_dir": str(self.engine.cfg.dir),
                 "volume": self.engine.cfg.volume,
                 "monitor": self.engine.cfg.monitor,
+                "saturation": self.engine.cfg.saturation,
+                "exclusive": self.engine.cfg.exclusive,
+                "keymap": self.engine.cfg.keymap,
             }
         if cmd == "set":
             key, value = req.get("key"), req.get("value")
@@ -110,10 +139,31 @@ class Daemon:
                 self.engine.cfg.volume = max(0.0, min(2.0, float(value)))
             elif key == "monitor":
                 self.engine.cfg.monitor = bool(value)
+            elif key == "saturation":
+                self.engine.cfg.saturation = max(0, min(2, int(value)))
+            elif key == "exclusive":
+                self.engine.cfg.exclusive = bool(value)
             else:
                 return {"ok": False, "error": f"Clave desconocida: {key}"}
             self.engine.cfg.save()
             return {"ok": True}
+        if cmd == "bind":
+            name = resolve(req.get("name", ""), self.engine.sounds())
+            trigger = str(req.get("trigger", "")).strip()
+            if not trigger:
+                return {"ok": False, "error": "Falta el atajo (p. ej. F6 o CTRL+F1)."}
+            self.engine.cfg.keymap[name] = trigger
+            self.engine.cfg.save()
+            self._sync_hotkeys()
+            return {"ok": True, "bound": name, "trigger": trigger}
+        if cmd == "unbind":
+            name = req.get("name", "")
+            if name not in self.engine.cfg.keymap:
+                name = resolve(name, self.engine.sounds())
+            removed = self.engine.cfg.keymap.pop(name, None)
+            self.engine.cfg.save()
+            self._sync_hotkeys()
+            return {"ok": True, "unbound": name, "had": removed is not None}
         if cmd == "quit":
             threading.Thread(target=self.stop, daemon=True).start()
             return {"ok": True, "bye": True}
@@ -124,7 +174,11 @@ class Daemon:
     def start(self) -> None:
         """Crea el socket y arranca el hilo servidor (no bloquea)."""
         _prepare_socket_path()
-        self._server = _Server(str(SOCK_PATH), _Handler)
+        try:
+            self._server = _Server(str(SOCK_PATH), _Handler)
+        except OSError as e:
+            # Carrera: otro proceso hizo bind entre el sondeo y este punto.
+            raise DaemonError(f"No pude crear el socket de control: {e}") from e
         self._server.daemon = self  # type: ignore[attr-defined]
         os.chmod(SOCK_PATH, 0o600)
         self._thread = threading.Thread(
@@ -142,28 +196,57 @@ class Daemon:
             server.server_close()
             SOCK_PATH.unlink(missing_ok=True)
         self._done.set()
+        if self._loop is not None:
+            from gi.repository import GLib
+            GLib.idle_add(self._loop.quit)
 
     def run_forever(self) -> None:
         """Modo daemon en primer plano (pipepad daemon)."""
         import signal
 
+        from gi.repository import GLib
+
+        from . import hotkeys
+
         self.engine.ensure_mic()
         self.start()
 
-        def _sig(_signum, _frame):
-            self._done.set()
+        loop = GLib.MainLoop()
+        self._loop = loop
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig,
+                                 lambda: (loop.quit(), GLib.SOURCE_REMOVE)[1])
 
-        signal.signal(signal.SIGINT, _sig)
-        signal.signal(signal.SIGTERM, _sig)
+        if hotkeys.portal_available():
+            def on_hotkey(name: str) -> None:
+                threading.Thread(
+                    target=self._play_quiet, args=(name,), daemon=True
+                ).start()
+
+            self.hotkeys_factory = lambda: hotkeys.GlobalShortcuts(
+                on_hotkey, on_status=print)
+            if self.engine.cfg.keymap:
+                self.hotkeys = self.hotkeys_factory()
+                self.hotkeys.start(dict(self.engine.cfg.keymap))
+
         print(f"PipePad daemon listo — socket: {SOCK_PATH}")
-        print("Micrófono virtual activo: «PipePad-Microphone»")
+        print("Micrófono virtual activo: «PipePad Microphone»")
         try:
-            self._done.wait()
+            loop.run()
         finally:
+            self._loop = None
+            if self.hotkeys is not None:
+                self.hotkeys.close()
             try:
                 self.stop()
             finally:
                 self.engine.shutdown()
+
+    def _play_quiet(self, name: str) -> None:
+        try:
+            self.engine.play_name(name)
+        except AudioError as e:
+            print(f"Atajo '{name}': {e}")
 
 
 def send(req: dict, timeout: float = 10.0) -> dict | None:

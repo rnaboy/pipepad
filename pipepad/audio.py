@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
 import os
 import re
 import shutil
+import signal as _signal
 import subprocess
 import tempfile
 import threading
@@ -18,18 +20,24 @@ from .config import Config
 SINK_NAME = "pipepad_sink"
 MIC_NAME = "pipepad_mic"
 SINK_DESC = "PipePad"
-# pipewire-pulse 1.6 trunca las descripciones con espacios: usar guion.
-MIC_DESC = "PipePad-Microphone"
+MIC_DESC = "PipePad Microphone"
 
 # Formatos que pw-play reproduce directamente (libsndfile).
 PLAYABLE = {".wav", ".mp3", ".flac", ".ogg", ".oga", ".aiff", ".aif"}
 # Formatos que convertimos a wav en caché con ffmpeg.
 CONVERTIBLE = {".m4a", ".aac", ".opus", ".webm", ".mp4", ".mkv", ".wma"}
 
+# Niveles de saturación (efecto "micrófono roto"): ganancia + clipping.
+SATURATION_FILTERS = {
+    1: "volume=9dB,asoftclip=type=tanh:output=0.9",    # media
+    2: "volume=17dB,asoftclip=type=hard:output=0.9",   # alta
+}
+
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "pipepad"
 STATE_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "pipepad"
 PREV_DEFAULT_FILE = STATE_DIR / "prev_default_source"
 SETUP_LOCK_FILE = STATE_DIR / "setup.lock"
+KEEPALIVE_PIDFILE = STATE_DIR / "keepalive.pid"
 
 
 class AudioError(RuntimeError):
@@ -60,58 +68,70 @@ class _SetupLock:
 class VirtualMic:
     """Crea y destruye el par sink nulo + fuente virtual de PipePad.
 
-    El audio se reproduce hacia `pipepad_sink`; su monitor está enlazado a
-    `pipepad_mic` (media.class=Audio/Source/Virtual), que los juegos ven
-    como un micrófono normal llamado "PipePad-Microphone".
+    Los nodos se crean con pw-cli (no pactl) para poder fijar propiedades
+    completas: descripción con espacios, `session.suspend-timeout-seconds=0`
+    y `node.pause-on-idle=false`, que evitan que WirePlumber suspenda los
+    nodos entre sonido y sonido (causa de audio entrecortado en Discord y
+    Steam). `object.linger=true` hace que sobrevivan al proceso creador.
+
+    Además, un flujo "keepalive" de silencio continuo mantiene el grafo
+    siempre activo, como hace Soundpad: los juegos reciben una señal
+    constante en lugar de un micrófono que aparece y desaparece.
     """
 
-    def modules(self) -> list[str]:
-        """IDs de los módulos pactl cargados por PipePad."""
-        out = _run(["pactl", "list", "short", "modules"]).stdout
-        ids = []
-        for line in out.splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 3 and (
-                f"sink_name={SINK_NAME}" in parts[2] or f"sink_name={MIC_NAME}" in parts[2]
-            ):
-                ids.append(parts[0])
-        return ids
+    # ---- nodos ----
 
-    def _node_exists(self, kind: str, name: str) -> bool:
-        out = _run(["pactl", "list", "short", kind]).stdout
-        return any(
-            len(p := line.split("\t")) >= 2 and p[1] == name for line in out.splitlines()
-        )
+    def _nodes(self) -> dict[str, list[int]]:
+        """IDs de los nodos PipePad, por node.name."""
+        r = _run(["pw-dump"])
+        found: dict[str, list[int]] = {SINK_NAME: [], MIC_NAME: []}
+        try:
+            objects = json.loads(r.stdout)
+        except ValueError:
+            return found
+        for obj in objects:
+            props = ((obj.get("info") or {}).get("props")) or {}
+            name = props.get("node.name")
+            if name in found and isinstance(obj.get("id"), int):
+                found[name].append(obj["id"])
+        return found
 
     def is_active(self) -> bool:
-        return self._node_exists("sinks", SINK_NAME) and self._node_exists("sources", MIC_NAME)
+        nodes = self._nodes()
+        return bool(nodes[SINK_NAME]) and bool(nodes[MIC_NAME])
 
-    def setup(self, set_default: bool = True) -> bool:
+    def _create_node(self, name: str, media_class: str, desc: str) -> None:
+        props = (
+            "{ factory.name=support.null-audio-sink "
+            f"node.name={name} "
+            f"media.class={media_class} "
+            f'node.description="{desc}" '
+            "object.linger=true "
+            "audio.position=[FL,FR] "
+            "node.pause-on-idle=false "
+            "session.suspend-timeout-seconds=0 }"
+        )
+        r = _run(["pw-cli", "create-node", "adapter", props])
+        if r.returncode != 0:
+            raise AudioError(f"No pude crear el nodo {name}: {r.stderr.strip()}")
+
+    def setup(self, set_default: bool = True, keepalive: bool = True) -> bool:
         """Garantiza que el micrófono virtual existe. Devuelve True si creó algo."""
         with _SetupLock():
+            nodes = self._nodes()
             created = False
-            if not self._node_exists("sinks", SINK_NAME):
-                r = _run([
-                    "pactl", "load-module", "module-null-sink",
-                    "media.class=Audio/Sink",
-                    f"sink_name={SINK_NAME}",
-                    f"sink_properties=device.description={SINK_DESC}",
-                ])
-                if r.returncode != 0:
-                    raise AudioError(f"No pude crear el sink de PipePad: {r.stderr.strip()}")
+            if not nodes[SINK_NAME]:
+                self._create_node(SINK_NAME, "Audio/Sink", SINK_DESC)
                 created = True
-            if not self._node_exists("sources", MIC_NAME):
-                r = _run([
-                    "pactl", "load-module", "module-null-sink",
-                    "media.class=Audio/Source/Virtual",
-                    f"sink_name={MIC_NAME}",
-                    f"sink_properties=device.description={MIC_DESC}",
-                ])
-                if r.returncode != 0:
-                    raise AudioError(f"No pude crear el micrófono virtual: {r.stderr.strip()}")
+            if not nodes[MIC_NAME]:
+                self._create_node(MIC_NAME, "Audio/Source/Virtual", MIC_DESC)
                 created = True
 
             self._link()
+            if keepalive:
+                self._start_keepalive()
+            else:
+                self._stop_keepalive()
             # Solo al crear: si el mic ya existía, no pelear con el usuario
             # si cambió su entrada por defecto a mano.
             if set_default and created:
@@ -149,18 +169,81 @@ class VirtualMic:
             PREV_DEFAULT_FILE.write_text(current)
         _run(["pactl", "set-default-source", MIC_NAME])
 
+    # ---- keepalive ----
+
+    def _keepalive_pid(self) -> int | None:
+        try:
+            pid = int(KEEPALIVE_PIDFILE.read_text().strip())
+        except (OSError, ValueError):
+            return None
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+        except OSError:
+            return None
+        return pid if ("pw-cat" in cmdline and SINK_NAME in cmdline) else None
+
+    def _start_keepalive(self) -> None:
+        if self._keepalive_pid() is not None:
+            return
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        # Silencio continuo hacia el sink: mantiene los nodos en RUNNING para
+        # que las apps de voz reciban una señal constante. start_new_session
+        # lo desacopla del proceso que lo lanzó (sobrevive al one-shot CLI).
+        proc = subprocess.Popen(
+            ["pw-cat", "-p", "--raw", "--format", "s16", "--rate", "48000",
+             "--channels", "2", "--target", SINK_NAME, "/dev/zero"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        KEEPALIVE_PIDFILE.write_text(str(proc.pid))
+
+    def _stop_keepalive(self) -> None:
+        pid = self._keepalive_pid()
+        if pid is not None:
+            try:
+                os.kill(pid, _signal.SIGTERM)
+            except OSError:
+                pass
+        KEEPALIVE_PIDFILE.unlink(missing_ok=True)
+
+    # ---- teardown ----
+
+    def _legacy_modules(self) -> list[str]:
+        """Módulos pactl de versiones anteriores de PipePad (migración)."""
+        out = _run(["pactl", "list", "short", "modules"]).stdout
+        ids = []
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and (
+                f"sink_name={SINK_NAME}" in parts[2] or f"sink_name={MIC_NAME}" in parts[2]
+            ):
+                ids.append(parts[0])
+        return ids
+
     def teardown(self) -> int:
-        """Descarga los módulos de PipePad y restaura la entrada por defecto."""
+        """Destruye los nodos de PipePad y restaura la entrada por defecto."""
         with _SetupLock():
-            ids = self.modules()
-            for mod_id in ids:
+            self._stop_keepalive()
+            # Keepalives huérfanos (pidfile perdido): mejor esfuerzo. Anclado
+            # a ^pw-cat para no matar procesos que solo mencionen el patrón.
+            if shutil.which("pkill"):
+                _run(["pkill", "-U", str(os.getuid()), "-f",
+                      f"^pw-cat .*--target {SINK_NAME}"])
+            count = 0
+            for mod_id in self._legacy_modules():
                 _run(["pactl", "unload-module", mod_id])
+                count += 1
+            nodes = self._nodes()
+            for ids in nodes.values():
+                for node_id in ids:
+                    _run(["pw-cli", "destroy", str(node_id)])
+                    count += 1
             if PREV_DEFAULT_FILE.exists():
                 prev = PREV_DEFAULT_FILE.read_text().strip()
                 if prev:
                     _run(["pactl", "set-default-source", prev])
                 PREV_DEFAULT_FILE.unlink(missing_ok=True)
-            return len(ids)
+            return count
 
 
 class Player:
@@ -180,11 +263,14 @@ class Player:
         except FileNotFoundError as e:
             raise AudioError(f"No se encontró el comando '{cmd[0]}'. ¿Está instalado?") from e
 
-    def play(self, path: Path, volume: float | None = None, monitor: bool | None = None) -> None:
+    def play(self, path: Path, volume: float | None = None, monitor: bool | None = None,
+             saturation: int | None = None) -> None:
         vol = self.cfg.volume if volume is None else volume
         vol = max(0.0, min(2.0, float(vol)))
         use_monitor = self.cfg.monitor if monitor is None else monitor
-        src = self._playable_path(Path(path))
+        sat = self.cfg.saturation if saturation is None else saturation
+        sat = max(0, min(2, int(sat)))
+        src = self._playable_path(Path(path), sat)
 
         procs = [self._spawn(["pw-play", "--target", SINK_NAME, "--volume", f"{vol:.2f}", str(src)])]
         if use_monitor:
@@ -194,18 +280,18 @@ class Player:
             self._reap_locked()
             self._procs.extend(procs)
 
-    def _cache_path(self, path: Path) -> Path:
+    def _cache_path(self, path: Path, sat: int) -> Path:
         # La clave incluye la ruta completa: dos archivos distintos con el
         # mismo stem no deben compartir entrada de caché.
         key = hashlib.sha1(str(path.resolve()).encode()).hexdigest()[:12]
-        return CACHE_DIR / f"{path.stem}-{key}.wav"
+        return CACHE_DIR / f"{path.stem}-{key}-s{sat}.wav"
 
-    def _playable_path(self, path: Path) -> Path:
+    def _playable_path(self, path: Path, sat: int = 0) -> Path:
         if not path.exists():
             raise AudioError(f"El archivo no existe: {path}")
-        if path.suffix.lower() in PLAYABLE:
+        if sat == 0 and path.suffix.lower() in PLAYABLE:
             return path
-        cached = self._cache_path(path)
+        cached = self._cache_path(path, sat)
         with self._convert_lock:
             if cached.exists() and cached.stat().st_mtime >= path.stat().st_mtime:
                 return cached
@@ -216,10 +302,11 @@ class Player:
             fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, suffix=".tmp.wav")
             os.close(fd)
             try:
-                r = _run([
-                    "ffmpeg", "-y", "-v", "error", "-i", str(path),
-                    "-vn", "-ar", "48000", tmp,
-                ])
+                cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vn", "-ar", "48000"]
+                if sat in SATURATION_FILTERS:
+                    cmd += ["-af", SATURATION_FILTERS[sat]]
+                cmd.append(tmp)
+                r = _run(cmd)
                 if r.returncode != 0:
                     raise AudioError(f"ffmpeg no pudo convertir {path.name}: {r.stderr.strip()}")
                 os.replace(tmp, cached)
@@ -247,6 +334,7 @@ class Player:
                 p.wait(timeout=max(0.05, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 p.kill()
+                p.wait()
         return len(procs)
 
     def wait(self) -> None:
@@ -364,23 +452,29 @@ class Engine:
         # Serializa hilos del mismo proceso (GUI + servidor); _SetupLock
         # serializa además procesos distintos (one-shot vs daemon).
         with self._mic_lock:
-            self.mic.setup(set_default=self.cfg.set_default)
+            self.mic.setup(set_default=self.cfg.set_default,
+                           keepalive=self.cfg.keepalive)
 
     def sounds(self) -> dict[str, Path]:
         return list_sounds(self.cfg.dir)
 
     def play_name(self, name: str, volume: float | None = None,
-                  monitor: bool | None = None) -> str:
+                  monitor: bool | None = None, saturation: int | None = None) -> str:
         sounds = self.sounds()
         resolved = resolve(name, sounds)
         self.ensure_mic()
-        self.player.play(sounds[resolved], volume=volume, monitor=monitor)
+        if self.cfg.exclusive:
+            self.player.stop_all()
+        self.player.play(sounds[resolved], volume=volume, monitor=monitor,
+                         saturation=saturation)
         return resolved
 
     def play_path(self, path: Path, volume: float | None = None,
-                  monitor: bool | None = None) -> None:
+                  monitor: bool | None = None, saturation: int | None = None) -> None:
         self.ensure_mic()
-        self.player.play(path, volume=volume, monitor=monitor)
+        if self.cfg.exclusive:
+            self.player.stop_all()
+        self.player.play(path, volume=volume, monitor=monitor, saturation=saturation)
 
     def stop(self) -> int:
         return self.player.stop_all()
