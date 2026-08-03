@@ -75,7 +75,10 @@ system default input, resolved inside the game's container. Launch PipePad
 *before* the game, leave Steam's voice input on **"Default"**, and if it still
 doesn't work force it with a launch option: `PULSE_SOURCE=pipepad_mic %command%`.
 Diagnose with `pactl list source-outputs` and move a stream live with
-`pactl move-source-output <id> pipepad_mic`.
+`pactl move-source-output <id> pipepad_mic`. PipeWire also remembers per-stream
+volumes and some games (CS2) get stored with the mic **muted at 0%** — routing
+fine, zero audio; PipePad checks and un-mutes affected streams on every play
+(`auto_unmute`).
 
 ### If it sounds choppy or robotic
 
@@ -92,7 +95,7 @@ Voice apps ship filters tuned for human speech that mangle music:
 `~/.config/pipepad/config.json` — see the Spanish README for the full table:
 `sounds_dir`, `volume`, `monitor`, `monitor_volume`, `set_default`,
 `keep_devices`, `keepalive`, `exclusive`, `saturation`, `keymap`, `stop_key`,
-`yt_dlp`.
+`auto_unmute`, `yt_dlp`.
 
 ## Alternatives
 

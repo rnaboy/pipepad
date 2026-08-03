@@ -120,6 +120,11 @@ del contenedor del juego. Con PipePad abierto:
    muestra de qué fuente captura cada aplicación; si el juego apunta a otra,
    muévelo al vuelo con `pactl move-source-output <id> pipepad_mic`.
 
+> 💡 PipeWire recuerda el volumen por tipo de stream, y algunos juegos (le
+> pasó a CS2) quedan guardados con el micrófono **silenciado al 0 %**: el
+> enrutado es correcto pero no se oye nada. PipePad revisa esto en cada
+> reproducción y desmutea solo los streams afectados (`auto_unmute`).
+
 ### Si se oye entrecortado o robótico
 
 Las apps de voz traen filtros pensados para voz humana que destrozan la música:
@@ -149,6 +154,7 @@ Las apps de voz traen filtros pensados para voz humana que destrozan la música:
 | `saturation` | `0` | 0 normal, 1 media, 2 alta |
 | `keymap` | `{}` | atajos: `{"xd": "F6", "kiss": "CTRL+F1"}` |
 | `stop_key` | `""` | tecla global para detener todo (`"F12"`) |
+| `auto_unmute` | `true` | desmutear juegos que abren el mic silenciados al 0 % |
 | `yt_dlp` | `yt-dlp` | binario para `pipepad add <url>` |
 
 ## Solución de problemas

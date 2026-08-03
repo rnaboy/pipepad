@@ -29,6 +29,7 @@ class Config:
     saturation: int = 0          # 0 = normal, 1 = media, 2 = alta
     keymap: dict = field(default_factory=dict)  # nombre de sonido -> atajo ("F6", "CTRL+F1")
     stop_key: str = ""           # atajo global para detener todo (p. ej. "F12")
+    auto_unmute: bool = True     # desmutear juegos que abren el mic silenciados
     yt_dlp: str = "yt-dlp"       # binario usado por `pipepad add <url>`
 
     @property

@@ -206,6 +206,58 @@ class VirtualMic:
                 pass
         KEEPALIVE_PIDFILE.unlink(missing_ok=True)
 
+    # ---- streams de captura ----
+
+    def unmute_captures(self) -> int:
+        """Desmutea streams de captura enganchados al micrófono virtual.
+
+        PipeWire recuerda volumen y silencio por tipo de stream
+        (module-stream-restore): si un juego quedó guardado como muteado
+        (le ocurrió a CS2, con media.role=game), abre el micrófono con el
+        volumen a 0 y "no se te oye" aunque el enrutado esté perfecto.
+        Devuelve cuántos streams corrigió.
+        """
+        r = _run(["pw-dump"])
+        try:
+            objects = json.loads(r.stdout)
+        except ValueError:
+            return 0
+        mic_ids: set[int] = set()
+        links: list[tuple[int, int]] = []  # (nodo de salida, nodo de entrada)
+        streams: dict[int, dict] = {}
+        for obj in objects:
+            if not isinstance(obj.get("id"), int):
+                continue
+            info = obj.get("info") or {}
+            props = info.get("props") or {}
+            if props.get("node.name") == MIC_NAME:
+                mic_ids.add(obj["id"])
+            if obj.get("type") == "PipeWire:Interface:Link":
+                out_n = info.get("output-node-id")
+                in_n = info.get("input-node-id")
+                if isinstance(out_n, int) and isinstance(in_n, int):
+                    links.append((out_n, in_n))
+            if props.get("media.class") == "Stream/Input/Audio":
+                streams[obj["id"]] = obj
+        fixed = 0
+        for sid in {i for o, i in links if o in mic_ids}:
+            obj = streams.get(sid)
+            if obj is None:
+                continue
+            info = obj.get("info") or {}
+            serial = (info.get("props") or {}).get("object.serial")
+            muted = silent = False
+            for p in (info.get("params") or {}).get("Props") or []:
+                if "mute" in p:
+                    muted = bool(p.get("mute"))
+                    vols = p.get("channelVolumes") or []
+                    silent = bool(vols) and max(vols) < 0.001
+            if serial is not None and (muted or silent):
+                _run(["pactl", "set-source-output-mute", str(serial), "0"])
+                _run(["pactl", "set-source-output-volume", str(serial), "100%"])
+                fixed += 1
+        return fixed
+
     # ---- teardown ----
 
     def _legacy_modules(self) -> list[str]:
@@ -454,6 +506,15 @@ class Engine:
         with self._mic_lock:
             self.mic.setup(set_default=self.cfg.set_default,
                            keepalive=self.cfg.keepalive)
+        if self.cfg.auto_unmute:
+            # En segundo plano: no retrasar el sonido que se va a disparar.
+            threading.Thread(target=self._unmute_quiet, daemon=True).start()
+
+    def _unmute_quiet(self) -> None:
+        try:
+            self.mic.unmute_captures()
+        except AudioError:
+            pass
 
     def sounds(self) -> dict[str, Path]:
         return list_sounds(self.cfg.dir)
