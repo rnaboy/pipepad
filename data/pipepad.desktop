@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PipePad
+Comment=Soundboard con micrófono virtual (PipeWire)
+Exec=pipepad gui
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=soundboard;soundpad;microfono;virtual;

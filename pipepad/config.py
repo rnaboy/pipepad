@@ -1,0 +1,83 @@
+"""Configuración persistente de PipePad (~/.config/pipepad/config.json)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import dataclass, asdict
+from pathlib import Path
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "pipepad"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+
+
+@dataclass
+class Config:
+    sounds_dir: str = "~/Music/soundpad"
+    volume: float = 1.0          # volumen hacia el micrófono virtual (0.0 - 2.0)
+    monitor: bool = True         # reproducir también por los altavoces
+    monitor_volume: float = 1.0  # volumen del monitoreo local
+    set_default: bool = True     # poner el mic virtual como entrada por defecto
+    keep_devices: bool = False   # no destruir el mic virtual al salir
+    yt_dlp: str = "yt-dlp"       # binario usado por `pipepad add <url>`
+
+    @property
+    def dir(self) -> Path:
+        return Path(self.sounds_dir).expanduser()
+
+    @classmethod
+    def load(cls) -> "Config":
+        cfg = cls()
+        if not CONFIG_FILE.exists():
+            return cfg
+        try:
+            data = json.loads(CONFIG_FILE.read_text())
+            if not isinstance(data, dict):
+                raise ValueError("el contenido no es un objeto JSON")
+        except (OSError, ValueError) as e:
+            # Conservar el archivo dañado: un save() posterior no debe destruir
+            # la configuración que el usuario escribió a mano.
+            backup = CONFIG_FILE.with_name("config.json.bad")
+            try:
+                CONFIG_FILE.replace(backup)
+                extra = f" (copia guardada en {backup})"
+            except OSError:
+                extra = ""
+            print(f"Aviso: config.json inválido ({e}); "
+                  f"se usan los valores por defecto{extra}.", file=sys.stderr)
+            return cfg
+
+        defaults = cls()
+        for key, value in data.items():
+            if not hasattr(defaults, key):
+                continue
+            default = getattr(defaults, key)
+            try:
+                if isinstance(default, bool):
+                    if isinstance(value, bool):
+                        coerced = value
+                    elif isinstance(value, str) and value.lower() in ("true", "false"):
+                        coerced = value.lower() == "true"
+                    else:
+                        raise ValueError(value)
+                elif isinstance(default, float):
+                    coerced = float(value)
+                elif isinstance(default, str):
+                    if not isinstance(value, str):
+                        raise ValueError(value)
+                    coerced = value
+                else:
+                    coerced = value
+            except (TypeError, ValueError):
+                print(f"Aviso: valor inválido para '{key}' en config.json; "
+                      f"se usa el valor por defecto.", file=sys.stderr)
+                continue
+            setattr(cfg, key, coerced)
+        cfg.volume = max(0.0, min(2.0, cfg.volume))
+        cfg.monitor_volume = max(0.0, min(2.0, cfg.monitor_volume))
+        return cfg
+
+    def save(self) -> None:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False) + "\n")
