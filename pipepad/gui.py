@@ -13,7 +13,7 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 from . import hotkeys  # noqa: E402
 from .audio import AudioError, Engine, add_sound  # noqa: E402
-from .config import Config  # noqa: E402
+from .config import Config, STOP_ID  # noqa: E402
 from .server import Daemon, DaemonError, send  # noqa: E402
 
 CSS = b"""
@@ -69,6 +69,13 @@ class PipePadWindow(Gtk.ApplicationWindow):
                               tooltip_text="Detener todo (Esc)")
         stop_btn.connect("clicked", self.on_stop)
         header.pack_start(stop_btn)
+
+        self.stop_key_btn = Gtk.Button(
+            label=self.engine.cfg.stop_key or "＋ tecla",
+            tooltip_text="Tecla global para detener todo (Retroceso borra)")
+        self.stop_key_btn.add_css_class("key-button")
+        self.stop_key_btn.connect("clicked", self.on_assign_key, STOP_ID)
+        header.pack_start(self.stop_key_btn)
 
         add_btn = Gtk.Button(icon_name="list-add-symbolic",
                              tooltip_text="Añadir sonido desde un archivo")
@@ -220,67 +227,80 @@ class PipePadWindow(Gtk.ApplicationWindow):
 
     # ---- asignación de teclas ----
 
+    def _binding_label(self, name: str) -> str:
+        if name == STOP_ID:
+            return self.engine.cfg.stop_key or "＋ tecla"
+        return self.engine.cfg.keymap.get(name, "＋ tecla")
+
     def on_assign_key(self, btn: Gtk.Button, name: str) -> None:
         if self._capture_button is not None:
-            self._capture_button.set_label(
-                self.engine.cfg.keymap.get(self._capture_name, "＋ tecla"))
+            self._capture_button.set_label(self._binding_label(self._capture_name))
         self._capture_name = name
         self._capture_button = btn
         btn.set_label("Pulsa una tecla…")
-        self.set_status(f"Asignando tecla a «{name}» — Esc cancela, Retroceso borra.")
+        shown = "detener todo" if name == STOP_ID else name
+        self.set_status(f"Asignando tecla a «{shown}» — Esc cancela, Retroceso borra.")
+
+    def _store_binding(self, name: str, trigger: str | None) -> None:
+        if name == STOP_ID:
+            self.engine.cfg.stop_key = trigger or ""
+        elif trigger is None:
+            self.engine.cfg.keymap.pop(name, None)
+        else:
+            self.engine.cfg.keymap[name] = trigger
 
     def _apply_binding(self, name: str, trigger: str | None) -> None:
         """Guarda el atajo y lo (re)registra en el portal del proceso dueño."""
         if self.daemon is not None:
-            if trigger is None:
-                self.engine.cfg.keymap.pop(name, None)
-            else:
-                self.engine.cfg.keymap[name] = trigger
+            self._store_binding(name, trigger)
             self.engine.cfg.save()
             self.daemon._sync_hotkeys()  # noqa: SLF001 — mismo proceso
         else:
             # Otro proceso (daemon/GUI) posee el portal: pedírselo por socket.
             try:
-                cmd = ({"cmd": "unbind", "name": name} if trigger is None
-                       else {"cmd": "bind", "name": name, "trigger": trigger})
+                cmd: dict = {"cmd": "unbind" if trigger is None else "bind"}
+                if name == STOP_ID:
+                    cmd["stop"] = True
+                else:
+                    cmd["name"] = name
+                if trigger is not None:
+                    cmd["trigger"] = trigger
                 resp = send(cmd)
                 if resp is None or not resp.get("ok"):
                     self.set_status(f"⚠ No pude guardar el atajo: "
                                     f"{(resp or {}).get('error', 'sin daemon')}")
                     return
-                if trigger is None:
-                    self.engine.cfg.keymap.pop(name, None)
-                else:
-                    self.engine.cfg.keymap[name] = trigger
+                self._store_binding(name, trigger)
             except DaemonError as e:
                 self.set_status(f"⚠ {e}")
                 return
+        shown = "detener todo" if name == STOP_ID else name
         if trigger is None:
-            self.set_status(f"Atajo de «{name}» borrado.")
+            self.set_status(f"Atajo de «{shown}» borrado.")
         else:
-            self.set_status(f"«{name}» → {trigger}. Si el sistema pide "
+            self.set_status(f"«{shown}» → {trigger}. Si el sistema pide "
                             "confirmación, acéptala para que funcione en juegos.")
 
     def on_key(self, _ctrl, keyval, _keycode, state) -> bool:
         if self._capture_name is not None:
             name, btn = self._capture_name, self._capture_button
             if keyval == Gdk.KEY_Escape:
-                btn.set_label(self.engine.cfg.keymap.get(name, "＋ tecla"))
+                btn.set_label(self._binding_label(name))
                 self._capture_name = self._capture_button = None
                 self.set_status("Asignación cancelada.")
                 return True
             if keyval == Gdk.KEY_BackSpace:
                 self._capture_name = self._capture_button = None
                 self._apply_binding(name, None)
-                btn.set_label(self.engine.cfg.keymap.get(name, "＋ tecla"))
+                btn.set_label(self._binding_label(name))
                 return True
             trigger = _trigger_from_event(keyval, state)
             if trigger is None:
                 return True  # modificador suelto: seguir esperando
             self._capture_name = self._capture_button = None
             self._apply_binding(name, trigger)
-            # keymap solo cambia si el guardado tuvo éxito: reflejar la verdad
-            btn.set_label(self.engine.cfg.keymap.get(name, "＋ tecla"))
+            # el atajo solo cambia si el guardado tuvo éxito: reflejar la verdad
+            btn.set_label(self._binding_label(name))
             return True
         if keyval == Gdk.KEY_Escape:
             self.on_stop()
@@ -356,6 +376,9 @@ def run(cfg: Config) -> int:
 
     if daemon is not None and hotkeys.portal_available():
         def on_hotkey(name: str) -> None:
+            if name == STOP_ID:
+                threading.Thread(target=engine.stop, daemon=True).start()
+                return
             threading.Thread(
                 target=lambda: _play_from_hotkey(engine, name), daemon=True
             ).start()
@@ -376,9 +399,9 @@ def run(cfg: Config) -> int:
         if win is None:
             win = PipePadWindow(application, engine, daemon)
             if daemon is not None and daemon.hotkeys_factory is not None \
-                    and engine.cfg.keymap:
+                    and (engine.cfg.keymap or engine.cfg.stop_key):
                 daemon.hotkeys = daemon.hotkeys_factory()
-                daemon.hotkeys.start(dict(engine.cfg.keymap))
+                daemon.hotkeys.start(engine.cfg.portal_keymap())
         win.present()
 
     app.connect("activate", on_activate)

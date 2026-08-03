@@ -30,6 +30,7 @@ entre sonido y sonido.
   con el juego en primer plano, en KDE y GNOME. La primera vez el sistema pide
   confirmación.
 - ✂️ **Modo exclusivo**: lanzar un sonido corta el anterior (configurable).
+- ⏹ **Tecla global de detener**: corta todo lo que suene, también en plena partida.
 - 🔥 **Saturación en 3 niveles**: normal, media y alta (efecto "micrófono roto").
 - 📥 `pipepad add <url> <nombre>` descarga audios con yt-dlp (YouTube, TikTok…).
 - 🔊 Monitoreo local («Escucharme») con volumen independiente.
@@ -60,6 +61,7 @@ pipepad
 - Botón **«＋ tecla»** en cada fila: púlsalo y luego la tecla que quieras
   (Retroceso borra el atajo, Esc cancela). El atajo funciona globalmente,
   también dentro del juego.
+- El **«＋ tecla»** junto al botón ⏹ asigna la tecla global de **detener todo**.
 - **Sat: No / Media / Alta** cambia la saturación.
 - 🔊 **Escucharme**: oyes el sonido también por tus altavoces.
 - **Esc** o ⏹ detiene todo; **+** añade sonidos desde un archivo.
@@ -73,6 +75,7 @@ pipepad play ~/clip.mp3      # también rutas
 pipepad stop                 # silencio
 pipepad bind xd F6           # atajo global para un sonido
 pipepad bind kiss CTRL+F1    # con modificadores: CTRL, ALT, SHIFT, LOGO
+pipepad bind stop F12        # tecla global para detener todo ("stop" es reservado)
 pipepad unbind xd            # quitar atajo
 pipepad set saturation 2     # 0 normal, 1 media, 2 alta
 pipepad set exclusive off    # permitir sonidos solapados
@@ -95,6 +98,27 @@ instante a través de un socket.
 3. Asigna teclas a tus sonidos y dispáralos en plena partida.
 
 > 💡 En Left 4 Dead 2 puedes probar cómo te oyen con `voice_loopback 1` en la consola.
+
+### Si el juego no capta el micrófono (L4D2, CS2…)
+
+Los juegos Source **ignoran el micrófono elegido en los ajustes de Steam**:
+capturan el dispositivo de entrada por defecto del sistema, resuelto dentro
+del contenedor del juego. Con PipePad abierto:
+
+1. Abre PipePad **antes** de lanzar el juego y no lo cierres a mitad de partida.
+2. En Steam → Ajustes → Voz deja la entrada de voz en **«Predeterminado»**
+   (elegir el dispositivo exacto suele fallar dentro del contenedor).
+3. Si aún no capta, fuérzalo: clic derecho al juego → Propiedades →
+   Opciones de lanzamiento:
+
+   ```
+   PULSE_SOURCE=pipepad_mic %command%
+   ```
+
+4. En L4D2 comprueba que el chat de voz está activado (Opciones → Audio).
+5. Diagnóstico en vivo: con el juego abierto, `pactl list source-outputs`
+   muestra de qué fuente captura cada aplicación; si el juego apunta a otra,
+   muévelo al vuelo con `pactl move-source-output <id> pipepad_mic`.
 
 ### Si se oye entrecortado o robótico
 
@@ -124,6 +148,7 @@ Las apps de voz traen filtros pensados para voz humana que destrozan la música:
 | `exclusive` | `true` | lanzar un sonido corta el anterior |
 | `saturation` | `0` | 0 normal, 1 media, 2 alta |
 | `keymap` | `{}` | atajos: `{"xd": "F6", "kiss": "CTRL+F1"}` |
+| `stop_key` | `""` | tecla global para detener todo (`"F12"`) |
 | `yt_dlp` | `yt-dlp` | binario para `pipepad add <url>` |
 
 ## Solución de problemas

@@ -26,6 +26,7 @@ Soundpad on Windows), PipePad feeds a continuous silence stream into the mic
 - ⌨️ **Real global hotkeys on Wayland** (XDG GlobalShortcuts portal): they work
   with a game in the foreground, on KDE and GNOME.
 - ✂️ **Exclusive mode**: playing a sound cuts off the previous one (configurable).
+- ⏹ **Global stop hotkey**: one key cuts everything, even mid-game.
 - 🔥 **3-level saturation** ("broken mic" effect): normal, medium, high.
 - 📥 `pipepad add <url> <name>` downloads audio via yt-dlp (YouTube, TikTok…).
 - 🔊 Local monitoring with independent volume.
@@ -50,6 +51,7 @@ pipepad                      # GUI (click a row to play; "＋ tecla" assigns a h
 pipepad list                 # list your library (default: ~/Music/soundpad)
 pipepad play xd              # play a sound (prefix matching works)
 pipepad bind xd F6           # global hotkey (CTRL, ALT, SHIFT, LOGO modifiers)
+pipepad bind stop F12        # global stop-everything hotkey ("stop" is reserved)
 pipepad unbind xd
 pipepad set saturation 2     # 0 normal, 1 medium, 2 high
 pipepad set exclusive off    # allow overlapping sounds
@@ -66,6 +68,15 @@ pipepad setup / teardown     # create / destroy the virtual mic manually
    **PipePad Microphone**. Games using the "default" mic need no changes.
 3. In L4D2, `voice_loopback 1` in the console lets you hear yourself.
 
+### If the game doesn't pick up the mic (L4D2, CS2…)
+
+Source games **ignore the mic chosen in Steam's settings** and capture the
+system default input, resolved inside the game's container. Launch PipePad
+*before* the game, leave Steam's voice input on **"Default"**, and if it still
+doesn't work force it with a launch option: `PULSE_SOURCE=pipepad_mic %command%`.
+Diagnose with `pactl list source-outputs` and move a stream live with
+`pactl move-source-output <id> pipepad_mic`.
+
 ### If it sounds choppy or robotic
 
 Voice apps ship filters tuned for human speech that mangle music:
@@ -80,7 +91,8 @@ Voice apps ship filters tuned for human speech that mangle music:
 
 `~/.config/pipepad/config.json` — see the Spanish README for the full table:
 `sounds_dir`, `volume`, `monitor`, `monitor_volume`, `set_default`,
-`keep_devices`, `keepalive`, `exclusive`, `saturation`, `keymap`, `yt_dlp`.
+`keep_devices`, `keepalive`, `exclusive`, `saturation`, `keymap`, `stop_key`,
+`yt_dlp`.
 
 ## Alternatives
 

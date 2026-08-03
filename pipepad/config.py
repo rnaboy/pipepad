@@ -12,6 +12,9 @@ from pathlib import Path
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "pipepad"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
+# Id reservado en el portal de atajos para "detener todo" (no es un sonido).
+STOP_ID = "__stop__"
+
 
 @dataclass
 class Config:
@@ -25,11 +28,19 @@ class Config:
     exclusive: bool = True       # lanzar un sonido corta el anterior
     saturation: int = 0          # 0 = normal, 1 = media, 2 = alta
     keymap: dict = field(default_factory=dict)  # nombre de sonido -> atajo ("F6", "CTRL+F1")
+    stop_key: str = ""           # atajo global para detener todo (p. ej. "F12")
     yt_dlp: str = "yt-dlp"       # binario usado por `pipepad add <url>`
 
     @property
     def dir(self) -> Path:
         return Path(self.sounds_dir).expanduser()
+
+    def portal_keymap(self) -> dict:
+        """Atajos para el portal: sonidos + el reservado de detener todo."""
+        full = dict(self.keymap)
+        if self.stop_key:
+            full[STOP_ID] = self.stop_key
+        return full
 
     @classmethod
     def load(cls) -> "Config":

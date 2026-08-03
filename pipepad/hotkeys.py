@@ -16,6 +16,8 @@ from typing import Callable
 
 from gi.repository import Gio, GLib
 
+from .config import STOP_ID
+
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
 IFACE_SHORTCUTS = "org.freedesktop.portal.GlobalShortcuts"
@@ -136,7 +138,9 @@ class GlobalShortcuts:
         token = self._token()
         shortcuts = [
             (name, {
-                "description": GLib.Variant("s", f"PipePad: {name}"),
+                "description": GLib.Variant(
+                    "s", "PipePad: detener todo" if name == STOP_ID
+                    else f"PipePad: {name}"),
                 "preferred_trigger": GLib.Variant("s", trigger),
             })
             for name, trigger in sorted(keymap.items())

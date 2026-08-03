@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 
 from .audio import AudioError, Engine, resolve
-from .config import Config
+from .config import Config, STOP_ID
 
 SOCK_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "pipepad"
 SOCK_PATH = SOCK_DIR / "pipepad.sock"
@@ -91,7 +91,7 @@ class Daemon:
             return
         from gi.repository import GLib
 
-        keymap = dict(self.engine.cfg.keymap)
+        keymap = self.engine.cfg.portal_keymap()
 
         def apply() -> bool:
             if self.hotkeys is None and self.hotkeys_factory is not None:
@@ -132,6 +132,7 @@ class Daemon:
                 "saturation": self.engine.cfg.saturation,
                 "exclusive": self.engine.cfg.exclusive,
                 "keymap": self.engine.cfg.keymap,
+                "stop_key": self.engine.cfg.stop_key,
             }
         if cmd == "set":
             key, value = req.get("key"), req.get("value")
@@ -148,15 +149,25 @@ class Daemon:
             self.engine.cfg.save()
             return {"ok": True}
         if cmd == "bind":
-            name = resolve(req.get("name", ""), self.engine.sounds())
             trigger = str(req.get("trigger", "")).strip()
             if not trigger:
                 return {"ok": False, "error": "Falta el atajo (p. ej. F6 o CTRL+F1)."}
-            self.engine.cfg.keymap[name] = trigger
+            if req.get("stop"):
+                self.engine.cfg.stop_key = trigger
+                bound = "detener"
+            else:
+                bound = resolve(req.get("name", ""), self.engine.sounds())
+                self.engine.cfg.keymap[bound] = trigger
             self.engine.cfg.save()
             self._sync_hotkeys()
-            return {"ok": True, "bound": name, "trigger": trigger}
+            return {"ok": True, "bound": bound, "trigger": trigger}
         if cmd == "unbind":
+            if req.get("stop"):
+                had = bool(self.engine.cfg.stop_key)
+                self.engine.cfg.stop_key = ""
+                self.engine.cfg.save()
+                self._sync_hotkeys()
+                return {"ok": True, "unbound": "detener", "had": had}
             name = req.get("name", "")
             if name not in self.engine.cfg.keymap:
                 name = resolve(name, self.engine.sounds())
@@ -219,15 +230,18 @@ class Daemon:
 
         if hotkeys.portal_available():
             def on_hotkey(name: str) -> None:
+                if name == STOP_ID:
+                    threading.Thread(target=self.engine.stop, daemon=True).start()
+                    return
                 threading.Thread(
                     target=self._play_quiet, args=(name,), daemon=True
                 ).start()
 
             self.hotkeys_factory = lambda: hotkeys.GlobalShortcuts(
                 on_hotkey, on_status=print)
-            if self.engine.cfg.keymap:
+            if self.engine.cfg.keymap or self.engine.cfg.stop_key:
                 self.hotkeys = self.hotkeys_factory()
-                self.hotkeys.start(dict(self.engine.cfg.keymap))
+                self.hotkeys.start(self.engine.cfg.portal_keymap())
 
         print(f"PipePad daemon listo — socket: {SOCK_PATH}")
         print("Micrófono virtual activo: «PipePad Microphone»")

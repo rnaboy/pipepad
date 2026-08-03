@@ -48,10 +48,10 @@ def _build_parser() -> argparse.ArgumentParser:
     add.add_argument("name", nargs="?", default=None, help="nombre con el que guardarlo")
 
     bind = sub.add_parser("bind", help="asignar un atajo global a un sonido")
-    bind.add_argument("name", help="nombre del sonido")
+    bind.add_argument("name", help='nombre del sonido, o "stop" para el atajo de detener todo')
     bind.add_argument("trigger", help="atajo, p. ej. F6 o CTRL+F1")
     unbind = sub.add_parser("unbind", help="quitar el atajo global de un sonido")
-    unbind.add_argument("name", help="nombre del sonido")
+    unbind.add_argument("name", help='nombre del sonido, o "stop"')
 
     cfg_cmd = sub.add_parser(
         "set", help="cambiar configuración (volume, monitor, saturation, exclusive)")
@@ -129,10 +129,14 @@ def _cmd_set(args, cfg: Config) -> int:
 
 
 def _cmd_bind(args, cfg: Config) -> int:
-    if args.command == "bind":
-        req = {"cmd": "bind", "name": args.name, "trigger": args.trigger}
+    is_stop = args.name.lower() == "stop"  # palabra reservada
+    req: dict = {"cmd": args.command}
+    if is_stop:
+        req["stop"] = True
     else:
-        req = {"cmd": "unbind", "name": args.name}
+        req["name"] = args.name
+    if args.command == "bind":
+        req["trigger"] = args.trigger
     resp = send(req)
     if resp is not None:
         if not resp.get("ok"):
@@ -149,14 +153,29 @@ def _cmd_bind(args, cfg: Config) -> int:
     # arranquen la GUI o el daemon.
     from .audio import list_sounds, resolve
     if args.command == "bind":
-        name = resolve(args.name, list_sounds(cfg.dir))
-        cfg.keymap[name] = args.trigger
+        if is_stop:
+            cfg.stop_key = args.trigger
+            shown = "detener"
+        else:
+            shown = resolve(args.name, list_sounds(cfg.dir))
+            cfg.keymap[shown] = args.trigger
         cfg.save()
-        print(f"«{name}» → {args.trigger} (se activará al abrir PipePad).")
+        print(f"«{shown}» → {args.trigger} (se activará al abrir PipePad).")
     else:
-        removed = cfg.keymap.pop(args.name, None)
+        if is_stop:
+            removed = cfg.stop_key or None
+            cfg.stop_key = ""
+        else:
+            removed = cfg.keymap.pop(args.name, None)
+            if removed is None:
+                # Igual que con daemon: admitir prefijos ("aya" → "ayayayay").
+                try:
+                    resolved = resolve(args.name, list_sounds(cfg.dir))
+                    removed = cfg.keymap.pop(resolved, None)
+                except AudioError:
+                    removed = None
         cfg.save()
-        print("Atajo borrado." if removed else "Ese sonido no tenía atajo.")
+        print("Atajo borrado." if removed else "No había ese atajo.")
     return 0
 
 
@@ -195,6 +214,8 @@ def _cmd_simple(command: str, cfg: Config) -> int:
             if keymap:
                 print("Atajos:            "
                       + ", ".join(f"{k}={v}" for k, v in sorted(keymap.items())))
+            if resp.get("stop_key"):
+                print(f"Tecla de detener:  {resp['stop_key']}")
         else:
             print(f"Biblioteca:        {cfg.dir} ({len(list_sounds(cfg.dir))} sonidos)")
         return 0
